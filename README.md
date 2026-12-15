@@ -1,14 +1,12 @@
 Quota Limiter Lab
 =================
 
-A small Go implementation of a token budget for concurrent requests. It uses only the standard library. The default experiment starts 50 goroutines with enough tokens for 10 simultaneous reservations.
+An API can check your token budget before a request starts, but it may only know the cost once the request finishes. This Go demo reserves the maximum cost up front, then charges for actual usage and returns the rest.
 
-**What happens when 50 requests arrive together?** Ten reserve tokens, 40 are rejected, and no request spends tokens another request has already reserved. Each accepted request consumes 30 tokens and returns the unused 70.
+Run a burst
+-----------
 
-Run the experiment
-------------------
-
-Install Go 1.22 or newer. No database, API key, or external service is required.
+All you need is Go 1.22 or newer. The demo uses the standard library and runs entirely in memory.
 
 ```sh
 git clone https://github.com/kaing615/quota-limiter-lab.git
@@ -23,58 +21,64 @@ round  clients  admitted  rejected  peak held  spent  available
 3      50       10        40        1000       300    700
 ```
 
-The CLI starts each round with a fresh budget. A start barrier releases the workers together. The coordinator waits for **every admission decision** before settling any reservation. This prevents early completions from freeing tokens while other workers are still trying to reserve them. Worker order can vary. The totals must stay the same.
+Why reject 40 requests if 700 tokens are still available?
+----------------------------------------------------------
 
-| Phase | Spent | Reserved | Available |
+The last column shows the balance **after** the requests finish. When the limiter rejects those 40 requests, all 1,000 tokens are still on hold.
+
+Each round starts with 1,000 tokens. The [CLI](cmd/burst/main.go) releases 50 goroutines at once, each asking to reserve 100 tokens. Ten reservations fill the budget. Each of those ten requests ends up using just 30 tokens, so together they spend 300 and release 700.
+
+| Point in the round | Spent | Reserved | Available |
 | --- | ---: | ---: | ---: |
-| Start | 0 | 0 | 1,000 |
-| Ten holds of 100 tokens | 0 | 1,000 | 0 |
-| Forty further attempts rejected | 0 | 1,000 | 0 |
-| Ten settlements of 30 tokens | 300 | 0 | 700 |
+| Before the burst | 0 | 0 | 1,000 |
+| After all 50 attempts, before settlement | 0 | 1,000 | 0 |
+| After the ten requests finish | 300 | 0 | 700 |
 
-Every row must satisfy `spent + reserved + available = limit`. The CLI exits with an error if the counts or balances differ from the expected values.
+The CLI waits for all 50 reservation attempts before it settles any request. Otherwise, two requests could finish early and free 140 tokens, enough for an eleventh to start. The scheduler decides which ten get through, but the count stays the same.
 
-Try a different budget
-----------------------
+Try a budget that leaves a remainder
+------------------------------------
 
 ```sh
 go run ./cmd/burst -clients 16 -budget 975 -hold 100 -used 25 -rounds 1
 ```
 
-Nine reservations fit. The remaining 75 tokens cannot fund a tenth. Seven requests are rejected. After settlement the budget holds 225 spent tokens and 750 available tokens.
+Nine reservations leave 75 tokens, too few for another hold of 100. The other seven requests fail. At 25 tokens each, the nine accepted requests spend 225 in total and leave 750 available.
 
 | Flag | Default | Meaning |
 | --- | ---: | --- |
-| `-clients` | 50 | Workers released at the start of each round |
-| `-budget` | 1,000 | Token limit for one round |
-| `-hold` | 100 | Maximum cost reserved before work begins |
-| `-used` | 30 | Actual cost per accepted request, from zero through the hold amount |
-| `-rounds` | 3 | Independent repetitions |
+| `-clients` | 50 | Goroutines competing for the same budget |
+| `-budget` | 1,000 | Tokens available at the start of each round |
+| `-hold` | 100 | Tokens each request must reserve before it starts |
+| `-used` | 30 | Tokens charged per accepted request, from zero to the amount held |
+| `-rounds` | 3 | Number of runs, each with a fresh budget |
 
-Reservation lifecycle
----------------------
+How the budget works
+--------------------
 
-[The budget](budget.go) protects admission and settlement with one mutex. Callers release the lock before performing any external work. A reservation handle refers to shared state, so copying the handle cannot create a second charge.
+[Budget](budget.go) uses one mutex to check the balance and record a reservation in the same critical section. It releases the lock before the caller does any work. At every step, `spent + reserved + available = limit`.
 
-| Operation | Effect |
+| Call | What happens |
 | --- | --- |
-| `Reserve(n)` | Atomically checks the available balance and holds `n` tokens. Returns `ErrExhausted` if the hold cannot fit. |
-| `Settle(used)` | Charges actual usage and releases the unused portion. Invalid usage leaves the hold open for correction. |
-| `Cancel()` | Returns the full hold without charging any tokens. |
-| `Snapshot()` | Reads all balances under the same lock. |
+| `Reserve(n)` | Holds `n` tokens. Returns `ErrInvalidAmount` for zero or negative amounts and `ErrExhausted` if the balance is too low. |
+| `Settle(used)` | Charges the actual cost and releases the difference. If `used` is negative or exceeds the hold, the call returns `ErrInvalidAmount` and leaves the reservation open. |
+| `Cancel()` | Releases the entire hold without charging the caller. |
+| `Snapshot()` | Reads all three balances and the limit under the same lock. |
 
-Only one settlement or cancellation can succeed for a reservation. Later calls return `ErrClosed`. The balance check subtracts existing obligations from the limit before comparison, avoiding overflow at the upper bound of `int64`.
+A copy of a reservation still points to the same state. If one goroutine calls `Settle` while another calls `Cancel` on a copy, only one can succeed. The other gets `ErrClosed`.
+
+This is a token budget for one process. It doesn't refill on a timer, and a restart clears the state. If a caller forgets to settle or cancel, the tokens stay on hold. A service running on several servers would need shared storage with atomic updates and a way to recover abandoned reservations.
 
 Tests and benchmarks
 --------------------
 
-Run the full check from the repository root on Linux, macOS, or WSL with Bash, a C compiler, and Go's race detector available.
+From the repository root, run the checks and benchmarks together on Linux, macOS, or WSL. You'll need Bash, a C compiler, and support for Go's race detector.
 
 ```sh
 bash scripts/bench.sh
 ```
 
-To run individual checks, including from PowerShell, use the Go commands directly.
+To run one check at a time, use these commands in Bash or PowerShell.
 
 ```sh
 go vet ./...
@@ -83,11 +87,6 @@ go test -race -count=1 ./...
 go test -run '^$' -bench . -benchmem -count=3 -cpu=1,4 .
 ```
 
-[Budget tests](budget_test.go) cover partial refunds, cancellation, competing finalizers, invalid amounts, integer limits, and accounting under contention. [Burst tests](cmd/burst/main_test.go) verify independent rounds, an empty budget, leftover tokens, and full admission.
+The [budget tests](budget_test.go) include a race between 64 copies of one reservation, a check at the `int64` limit, and a balance check under contention. The [CLI tests](cmd/burst/main_test.go) cover empty budgets, partial remainders, and independent rounds. The CLI also exits with an error if the counts or balances differ from what the inputs predict.
 
-The two parallel benchmarks measure a reserve-and-settle cycle and an unsuccessful reservation against a full budget. Go reports wall time per operation, bytes per operation, and allocations per operation. The `-cpu` option repeats each benchmark with one and four logical processors. These measurements cover the in-memory budget only. HTTP, storage, and upstream inference are outside the timed path.
-
-Scope
------
-
-This is a single-process experiment. It enforces a finite token balance without a time window. Every accepted request must eventually settle or cancel its reservation. State disappears on restart. A multi-instance service would also need shared atomic storage, durable request identifiers, and a recovery policy for abandoned reservations.
+`BenchmarkReserveSettle` times a successful reservation and settlement. `BenchmarkRejectWhenFull` times a failed attempt while another request holds the entire budget. Go runs each benchmark with one and four logical processors and reports time and allocations per operation. These timings cover the in-memory operations only. They exclude HTTP, database calls, and model inference.
