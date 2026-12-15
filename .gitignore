@@ -1,0 +1,5 @@
+/burst
+/burst.exe
+*.test
+coverage.out
+coverage.html
