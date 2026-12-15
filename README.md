@@ -36,6 +36,24 @@ Each round starts with 1,000 tokens. The [CLI](cmd/burst/main.go) releases 50 go
 
 The CLI waits for all 50 reservation attempts before it settles any request. Otherwise, two requests could finish early and free 140 tokens, enough for an eleventh to start. The scheduler decides which ten get through, but the count stays the same.
 
+Reproduce the 10-of-50 quota check
+----------------------------------
+
+For a budget of 5,370 tokens with 537 reserved per request, run this command from the repository root.
+
+```sh
+go run ./cmd/burst -clients 50 -budget 5370 -hold 537 -used 150 -rounds 3
+```
+
+```text
+round  clients  admitted  rejected  peak held  spent  available
+1      50       10        40        5370       1500   3870
+2      50       10        40        5370       1500   3870
+3      50       10        40        5370       1500   3870
+```
+
+Each of the ten accepted requests spends 150 tokens and releases 387. This standalone Go program checks the reservation counts and final balance in memory. It runs without an HTTP gateway, so it cannot reproduce HTTP 429 responses, provider integrations, or end-to-end latency measurements.
+
 Try a budget that leaves a remainder
 ------------------------------------
 
